@@ -5022,8 +5022,8 @@ def make_checkpoint_observation_summary_figure(
                 x,
                 ylim=clean_ylim,
                 xlim=common_xlim,
-                y_major=0.0002,
-                y_minor=0.00005,
+                y_major=None,
+                y_minor=None,
                 yfmt='%.4f',
             )
 
