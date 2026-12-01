@@ -38,7 +38,7 @@ calibrated_spectra  False   # Set True to generate flux-calibrated spectra/photo
 pmap            1584
 
 # Subarray region of interest
-ywindow         None	    # Vertical axis as seen in DS9
+ywindow         None        # Vertical axis as seen in DS9
 xwindow         None        # Horizontal axis as seen in DS9
 dqmask          True
 
@@ -50,7 +50,7 @@ interp_method   linear      # Interpolate bad pixels. Options: None (if no inter
 
 # Centroiding parameters
 centroid_method mgmc        # Method used for centroiding. Options: mgmc, fgc
-ctr_guess		fits    	# Initial guess of centroid position. If None, will first perform centroiding on whole frame (can sometimes fail)
+ctr_guess       fits        # Initial guess of centroid position. If None, will first perform centroiding on whole frame (can sometimes fail)
 ctr_cutout_size 10          # Cutoff size all around the centroid after the coarse centroid calculation or first centroid guess when using the mgmc method.
 centroid_tech   com         # (mgmc method param) Technique used for centroiding. Options: com, 1dg, 2dg
 gauss_frame     15          # (mgmc method param) Half-width away from second centroid guess to include in centroiding map for gaussian widths. Recommend ~15 for MIRI photometry.
