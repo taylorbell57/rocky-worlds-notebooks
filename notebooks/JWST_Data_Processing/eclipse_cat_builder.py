@@ -52,7 +52,7 @@ def _da1(value, visit_idx, units=None):
     ----------
     value : Any
         Value to place in the single-element array.
-    visit_idx : int or str
+    visit_idx : int
         Visit index to use as the coordinate value.
     units : str or None, optional
         Units to attach to the DataArray (stored in ``attrs['units']``).
@@ -530,7 +530,7 @@ def _ensure_var(ds, name, vtype, visit_idx):
         Variable name to ensure.
     vtype : {'float', 'str', 'datetime'}
         Desired variable type.
-    visit_idx : int or str
+    visit_idx : int
         Visit index for the single row.
 
     Returns
@@ -572,9 +572,6 @@ def concat_eclipse_visits(datasets):
     - Datetime fields use NaT.
     - All provenance text (``R_*``, ``S_*``, and ``CRDS_*``) are strings.
     - Text/provenance fields are filled with empty strings.
-    - Catalogs containing ``joint`` use string visit labels, with numeric
-      visits sorted numerically and ``joint`` last. Integer-only catalogs
-      retain integer coordinates.
     """
     if not datasets:
         raise ValueError('No datasets provided for concatenation.')
@@ -602,14 +599,9 @@ def concat_eclipse_visits(datasets):
 
     # Normalize variable sets across inputs before concatenating.
     norm = []
-    has_joint = any(
-        str(np.asarray(ds['visit'].values).item()) == 'joint'
-        for ds in datasets
-    )
     for ds in datasets:
-        v = np.asarray(ds['visit'].values).item()
-        v = str(v) if has_joint else int(v)
-        ds = ds.assign_coords(visit=[v])
+        # Get Python int visit index from coordinate.
+        v = int(np.asarray(ds['visit'].values).item())
         for name in sorted(all_vars):
             ds = _ensure_var(ds, name, _kind(name), v)
         norm.append(ds)
@@ -617,16 +609,51 @@ def concat_eclipse_visits(datasets):
     combined = xr.concat(norm, dim='visit', join='outer')
 
     # Sort rows by visit index.
-    order = sorted(
-        range(combined.sizes['visit']),
-        key=lambda i: (
-            (1, 0) if str(combined['visit'].values[i]) == 'joint'
-            else (0, int(combined['visit'].values[i]))
-        ),
-    )
+    order = np.argsort(combined['visit'].values)
     combined = combined.isel(visit=order)
     combined.attrs.update(datasets[0].attrs)
     return combined
+
+
+_STAT_SUFFIXES = ('', 'Error', 'UpperError', 'LowerError')
+
+
+def _stat_names(name):
+    """Return a variable name followed by its three uncertainty names."""
+    return [f'{name}{suffix}' for suffix in _STAT_SUFFIXES]
+
+
+def _order_checkpoint_variables(ds):
+    """
+    Order checkpoint catalog data variables for readability.
+
+    The order is: ``sharedDepth`` and its related variables (including its
+    eclipse time), ``freeDepth`` and its related variables, ``orbitalPeriod``
+    and ``eclipseEpoch``, ``absFlux`` and its uncertainties, ``date_obs``,
+    then all remaining metadata in their existing order.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        Checkpoint catalog dataset.
+
+    Returns
+    -------
+    xarray.Dataset
+        Dataset with the same contents and attributes in the new order.
+    """
+    leading = (
+        _stat_names('sharedDepth')
+        + _stat_names('sharedDepth_eclipseTime')
+        + _stat_names('freeDepth')
+        + _stat_names('freeDepth_eclipseTime')
+        + ['orbitalPeriod', 'eclipseEpoch']
+        + _stat_names('absFlux')
+        + ['date_obs']
+    )
+    names = [name for name in leading if name in ds.data_vars]
+    names += [name for name in ds.data_vars if name not in leading]
+    return ds[names]
 
 
 def save_multi_eclipse_hdf5(
@@ -635,6 +662,7 @@ def save_multi_eclipse_hdf5(
     out_dir='.',
     hlspver=None,
     filtername=None,
+    scalars=None,
 ):
     """
     Save multiple visits as a single HDF5 file named with ``checkpoint##``.
@@ -655,6 +683,9 @@ def save_multi_eclipse_hdf5(
     filtername : str or None, optional
         Filter name to embed in the filename. If ``None``, the function
         uses the shared ``filter`` value from the input datasets.
+    scalars : dict of str to xarray.DataArray or None, optional
+        Visit-independent (0-d) variables to add to the concatenated
+        dataset, keeping their attributes. Existing names are not allowed.
 
     Returns
     -------
@@ -699,8 +730,14 @@ def save_multi_eclipse_hdf5(
     if not ver:
         raise ValueError("HLSP version not provided and not found in attrs.")
 
-    # Concat visits
+    # Concat visits, then attach visit-independent variables
     combined = concat_eclipse_visits(datasets)
+    for name, da in (scalars or {}).items():
+        if name in combined:
+            raise ValueError(f'Scalar variable {name!r} already exists.')
+        combined[name] = da
+    if 'freeDepth' in combined:
+        combined = _order_checkpoint_variables(combined)
 
     if filtername is None:
         filters = {
@@ -869,7 +906,9 @@ def _build_measurements_hdu(ds):
     Parameters
     ----------
     ds : xarray.Dataset
-        Single- or multi-visit dataset produced by the builder.
+        Single- or multi-visit dataset produced by the builder. Checkpoint
+        datasets (containing ``freeDepth``) use the checkpoint columns
+        described below; all others use ``eclipseDepth*``/``eclipseTime*``.
 
     Returns
     -------
@@ -880,58 +919,59 @@ def _build_measurements_hdu(ds):
     Notes
     -----
     This rigid version assumes all required variables exist in ``ds``.
+
+    For checkpoint datasets the visit-independent variables
+    (``sharedDepth*``, ``freeDepth_eclipseTime*``,
+    ``sharedDepth_eclipseTime*``, and ``orbitalPeriod``) are repeated on
+    every row so that all results stay in this single table. ``VISIT`` is
+    the integer visit number and ``ECLIPSEEPOCH`` the integer orbit count.
     """
     n = ds.sizes['visit']
 
-    # Fixed units from variable attrs (no presence checks)
-    units = {
-        'ECLIPSEDEPTH': ds['eclipseDepth'].attrs.get('units', ''),
-        'ECLIPSEDEPTHERROR': ds['eclipseDepthError'].attrs.get('units', ''),
-        'ECLIPSEDEPTHUPPERERROR':
-        ds['eclipseDepthUpperError'].attrs.get('units', ''),
-        'ECLIPSEDEPTHLOWERERROR':
-        ds['eclipseDepthLowerError'].attrs.get('units', ''),
-        'ECLIPSETIME': ds['eclipseTime'].attrs.get('units', ''),
-        'ECLIPSETIMEERROR': ds['eclipseTimeError'].attrs.get('units', ''),
-        'ECLIPSETIMEUPPERERROR':
-        ds['eclipseTimeUpperError'].attrs.get('units', ''),
-        'ECLIPSETIMELOWERERROR':
-        ds['eclipseTimeLowerError'].attrs.get('units', ''),
-        'ABSFLUX': ds['absFlux'].attrs.get('units', ''),
-        'ABSFLUXERROR': ds['absFluxError'].attrs.get('units', ''),
-        'ABSFLUXUPPERERROR': ds['absFluxUpperError'].attrs.get('units', ''),
-        'ABSFLUXLOWERERROR': ds['absFluxLowerError'].attrs.get('units', ''),
+    if 'freeDepth' in ds:
+        float_names = (
+            _stat_names('sharedDepth')
+            + _stat_names('sharedDepth_eclipseTime')
+            + _stat_names('freeDepth')
+            + _stat_names('freeDepth_eclipseTime')
+            + ['orbitalPeriod']
+        )
+    else:
+        float_names = (
+            _stat_names('eclipseDepth') + _stat_names('eclipseTime')
+        )
+    float_names += _stat_names('absFlux')
+
+    # Units come from variable attrs, except for fixed observation fields
+    fixed_units = {
         'MJD_BEG': 'BMJD_TDB',
         'MJD_MID': 'BMJD_TDB',
         'MJD_END': 'BMJD_TDB',
         'XPOSURE': 's',
     }
 
-    # Helper for float columns (format 'D' = float64)
+    # Helper for float columns (format 'D' = float64); scalars are repeated
     def f(name):
         up = name.upper()
-        arr = ds[name].values.astype(np.float64)
-        unit = _to_ascii(units.get(up, '')) or None
-        return fits.Column(name=up, array=arr, format='D', unit=unit)
+        arr = np.broadcast_to(
+            ds[name].values.astype(np.float64), (n,)
+        ).copy()
+        unit = fixed_units.get(name) or ds[name].attrs.get('units', '')
+        return fits.Column(name=up, array=arr, format='D',
+                           unit=_to_ascii(unit) or None)
 
-    cols = [
-        f('eclipseDepth'),
-        f('eclipseDepthError'),
-        f('eclipseDepthUpperError'),
-        f('eclipseDepthLowerError'),
-        f('eclipseTime'),
-        f('eclipseTimeError'),
-        f('eclipseTimeUpperError'),
-        f('eclipseTimeLowerError'),
-        f('absFlux'),
-        f('absFluxError'),
-        f('absFluxUpperError'),
-        f('absFluxLowerError'),
-        f('MJD_BEG'),
-        f('MJD_MID'),
-        f('MJD_END'),
-        f('XPOSURE'),
-    ]
+    cols = [f(name) for name in float_names]
+    if 'eclipseEpoch' in ds:
+        # Directly after orbitalPeriod, matching the HDF5 variable order
+        cols.insert(
+            float_names.index('orbitalPeriod') + 1,
+            fits.Column(
+                name='ECLIPSEEPOCH',
+                array=ds['eclipseEpoch'].values.astype(np.int64),
+                format='K',
+            ),
+        )
+    cols += [f(name) for name in ('MJD_BEG', 'MJD_MID', 'MJD_END', 'XPOSURE')]
 
     # Helper for string columns (variable width up to 64)
     def scol(name, outname):
@@ -950,7 +990,11 @@ def _build_measurements_hdu(ds):
                            format=f'A{width}')
 
     cols += [
-        scol('visit', 'VISIT'),
+        fits.Column(
+            name='VISIT',
+            array=ds['visit'].values.astype(np.int64),
+            format='K',
+        ),
         scol('VISIT_ID', 'VISIT_ID'),
         scol('filter', 'FILTER'),
         scol('subarray', 'SUBARRAY'),
@@ -1085,8 +1129,7 @@ def hdf5_checkpoint_to_fits(h5_path):
     hdus = [phdu]
     # One header-only OBS### per visit
     for i in range(n):
-        if str(ds['visit'].values[i]) != 'joint':
-            hdus.append(_obs_hdu_for_visit(ds, i))
+        hdus.append(_obs_hdu_for_visit(ds, i))
     # Measurements table with all visits
     hdus.append(_build_measurements_hdu(ds))
     out_path = str(Path(h5_path).with_suffix('.fits'))
@@ -2913,61 +2956,106 @@ def _array_stats(values, decimals):
 
 
 def _checkpoint_depth_samples(samples, channel=0, pid=0):
-    """Read an exact depth posterior without shared-parameter fallback."""
+    """
+    Read an exact depth posterior without any shared-parameter fallback.
+
+    Parameters
+    ----------
+    samples : xarray.Dataset
+        Stage-5 posterior samples.
+    channel : int, optional
+        Zero-based Eureka channel. ``0`` reads the unsuffixed name.
+    pid : int, optional
+        Zero-based Eureka planet index.
+
+    Returns
+    -------
+    numpy.ndarray
+        Finite eclipse-depth samples (planet/star flux ratio).
+    """
     name = f'fp{_planet_suffix(pid)}'
     if channel:
         name += f'_ch{int(channel)}'
     if name not in samples:
         raise KeyError(
-            f'Missing checkpoint depth posterior {name!r}; provide shared '
-            'depth samples for joint and channel-specific depth samples '
-            'from the visit-dependent-depth simultaneous fit for visits.'
+            f'Missing checkpoint depth posterior {name!r}; the shared-depth '
+            'samples need the unsuffixed planet depth and the free-depth '
+            'samples need one depth per visit/channel.'
         )
     values = np.asarray(samples[name].values, dtype=float).ravel()
     if not values.size or not np.all(np.isfinite(values)):
-        raise ValueError(f'Depth posterior {name!r} must be nonempty and finite.')
+        raise ValueError(
+            f'Depth posterior {name!r} must be nonempty and finite.'
+        )
     return values
 
 
-def _set_catalog_depth(ds, fp_samples):
-    """Assign the four catalog depth statistics to a single-row dataset."""
+def _set_catalog_depth(ds, fp_samples, name='eclipseDepth'):
+    """
+    Assign the four depth statistics to a single-row dataset.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        Single-row dataset with a ``visit`` coordinate (modified in place).
+    fp_samples : array-like
+        Eclipse-depth samples as planet/star flux ratio.
+    name : str, optional
+        Base variable name; ``Error``, ``UpperError``, and ``LowerError``
+        are appended for the uncertainties.
+
+    Returns
+    -------
+    xarray.Dataset
+        The input dataset, for chaining.
+    """
     stats = _array_stats(
         np.asarray(fp_samples, dtype=float) * 1.0e6,
         eclipseDepthDecimals,
     )
     visit = np.asarray(ds['visit'].values).item()
-    for suffix, value in zip(
-        ('', 'Error', 'UpperError', 'LowerError'), stats
-    ):
-        ds[f'eclipseDepth{suffix}'] = _da1(
+    for suffix, value in zip(_STAT_SUFFIXES, stats):
+        ds[f'{name}{suffix}'] = _da1(
             value, visit, units=eclipseDepth_units
         )
     return ds
 
 
-def _joint_catalog_row(template, fp_samples):
-    """Create a depth-only joint row without borrowing visit measurements."""
-    ds = xr.Dataset(coords={'visit': ['joint']}, attrs=dict(template.attrs))
-    for name in template.data_vars:
-        if name == 'filter':
-            value = template[name].values.item()
-        elif np.issubdtype(template[name].dtype, np.datetime64):
-            value = np.datetime64('NaT', 'ns')
-        elif np.issubdtype(template[name].dtype, np.number):
-            value = np.nan
-        else:
-            value = ''
-        ds[name] = _da1(value, 'joint')
-        ds[name].attrs = dict(template[name].attrs)
-    return _set_catalog_depth(ds, fp_samples)
+def _scalar_stat_vars(name, values, decimals, units):
+    """
+    Build visit-independent (0-d) median and uncertainty variables.
+
+    Parameters
+    ----------
+    name : str
+        Base variable name; ``Error``, ``UpperError``, and ``LowerError``
+        are appended for the uncertainties.
+    values : array-like
+        Posterior samples.
+    decimals : int
+        Decimal places for rounding.
+    units : str
+        Units attached to every variable.
+
+    Returns
+    -------
+    dict of str to xarray.DataArray
+        Four 0-d float64 variables keyed by variable name.
+    """
+    stats = _array_stats(values, decimals)
+    return {
+        f'{name}{suffix}': xr.DataArray(
+            np.float64(value), attrs={'units': units}
+        )
+        for suffix, value in zip(_STAT_SUFFIXES, stats)
+    }
 
 
-def build_single_eclipse_from_arrays(
+def _add_visit_metadata(
+    ds,
     stage2_fits,
     stage3_specdata,
     stage4cal,
-    fp_samples,
-    t_secondary_samples_bjd,
     visit,
     STAR,
     PLANET,
@@ -2976,30 +3064,18 @@ def build_single_eclipse_from_arrays(
     ltt_corr=True,
 ):
     """
-    Build a single-visit catalog Dataset from resolved posterior arrays.
+    Add absolute flux, observation metadata, provenance, and HLSP attributes.
 
     Parameters
     ----------
-    stage2_fits : str
-        Path to the Stage-2 FITS file.
-    stage3_specdata : str
-        Path to Stage-3 spectral data product.
-    stage4cal : str
-        Path to Stage-4 flux calibration product.
-    fp_samples : array-like
-        Eclipse-depth samples as planet/star flux ratio.
-    t_secondary_samples_bjd : array-like
-        Secondary-eclipse time samples in BJD_TDB.
+    ds : xarray.Dataset
+        Single-row dataset with a ``visit`` coordinate (modified in place).
+    stage2_fits, stage3_specdata, stage4cal : str
+        Per-visit Stage-2/3/4cal inputs.
     visit : int
-        One-based visit index for the output product.
-    STAR : str
-        Host star identifier.
-    PLANET : str
-        Planet identifier.
-    SRC_DOI : str
-        Source-data DOI for this visit.
-    HLSPVER : str
-        HLSP version.
+        One-based visit index.
+    STAR, PLANET, SRC_DOI, HLSPVER : str
+        HLSP metadata.
     ltt_corr : bool, optional
         Whether reported eclipse times include a light-travel-time
         correction.
@@ -3007,7 +3083,7 @@ def build_single_eclipse_from_arrays(
     Returns
     -------
     xarray.Dataset
-        Single-row eclipse catalog dataset.
+        The input dataset, for chaining.
     """
     spec_ds = xr.load_dataset(stage3_specdata)
     fluxcal = xr.load_dataset(stage4cal)
@@ -3056,20 +3132,9 @@ def build_single_eclipse_from_arrays(
         crds_ctx_hdr or getattr(dm.meta.ref_file.crds, 'context_used', '')
     )
 
-    t_med, t_std, t_up, t_lo = _array_stats(
-        t_secondary_samples_bjd,
-        eclipseTimeDecimals,
-    )
-
     f_med, f_err = _stellar_flux_from_fluxcal(fluxcal)
 
     v = int(visit)
-    ds = _set_catalog_depth(xr.Dataset(coords={'visit': [v]}), fp_samples)
-
-    ds['eclipseTime'] = _da1(t_med, v, units=time_units)
-    ds['eclipseTimeError'] = _da1(t_std, v, units=time_units)
-    ds['eclipseTimeUpperError'] = _da1(t_up, v, units=time_units)
-    ds['eclipseTimeLowerError'] = _da1(t_lo, v, units=time_units)
 
     ds['absFlux'] = _da1(f_med, v, units=TUNIT)
     ds['absFluxError'] = _da1(f_err, v, units=TUNIT)
@@ -3127,6 +3192,80 @@ def build_single_eclipse_from_arrays(
     )
 
     return ds
+
+
+def build_single_eclipse_from_arrays(
+    stage2_fits,
+    stage3_specdata,
+    stage4cal,
+    fp_samples,
+    t_secondary_samples_bjd,
+    visit,
+    STAR,
+    PLANET,
+    SRC_DOI,
+    HLSPVER,
+    ltt_corr=True,
+):
+    """
+    Build a single-visit catalog Dataset from resolved posterior arrays.
+
+    Parameters
+    ----------
+    stage2_fits : str
+        Path to the Stage-2 FITS file.
+    stage3_specdata : str
+        Path to Stage-3 spectral data product.
+    stage4cal : str
+        Path to Stage-4 flux calibration product.
+    fp_samples : array-like
+        Eclipse-depth samples as planet/star flux ratio.
+    t_secondary_samples_bjd : array-like
+        Secondary-eclipse time samples in BJD_TDB.
+    visit : int
+        One-based visit index for the output product.
+    STAR : str
+        Host star identifier.
+    PLANET : str
+        Planet identifier.
+    SRC_DOI : str
+        Source-data DOI for this visit.
+    HLSPVER : str
+        HLSP version.
+    ltt_corr : bool, optional
+        Whether reported eclipse times include a light-travel-time
+        correction.
+
+    Returns
+    -------
+    xarray.Dataset
+        Single-row eclipse catalog dataset.
+    """
+    t_med, t_std, t_up, t_lo = _array_stats(
+        t_secondary_samples_bjd,
+        eclipseTimeDecimals,
+    )
+
+    v = int(visit)
+    ds = _set_catalog_depth(xr.Dataset(coords={'visit': [v]}), fp_samples)
+
+    ds['eclipseTime'] = _da1(t_med, v, units=time_units)
+    ds['eclipseTimeError'] = _da1(t_std, v, units=time_units)
+    ds['eclipseTimeUpperError'] = _da1(t_up, v, units=time_units)
+    ds['eclipseTimeLowerError'] = _da1(t_lo, v, units=time_units)
+
+    return _add_visit_metadata(
+        ds,
+        stage2_fits,
+        stage3_specdata,
+        stage4cal,
+        v,
+        STAR,
+        PLANET,
+        SRC_DOI,
+        HLSPVER,
+        ltt_corr=ltt_corr,
+    )
 
 
 def _catalog_from_shared_fit(
@@ -3342,6 +3481,217 @@ def build_single_eclipse_products(
     }
 
 
+_TIMING_PARAMS = ('t0', 'per', 't_secondary', 'tsec', 't_eclipse', 'teclipse')
+
+
+def _reject_channel_specific_timing(samples, epf_params, pid, label):
+    """
+    Require orbital timing parameters to be shared between visits.
+
+    Parameters
+    ----------
+    samples : xarray.Dataset
+        Stage-5 posterior samples.
+    epf_params : dict
+        Parsed EPF parameters.
+    pid : int
+        Zero-based Eureka planet index.
+    label : str
+        Description of the fit, used in the error message.
+
+    Raises
+    ------
+    ValueError
+        If ``t0``, ``per``, or a direct secondary-eclipse time has
+        channel-specific (``_chN``) samples or fixed EPF values. A single
+        reference eclipse time and per-visit orbit count would be ill-defined.
+    """
+    pattern = re.compile(
+        rf'^(?:{"|".join(_TIMING_PARAMS)})'
+        rf'{re.escape(_planet_suffix(pid))}_ch\d+$'
+    )
+    found = [str(name) for name in samples.data_vars if pattern.match(name)]
+    for name, record in (epf_params or {}).items():
+        value = record.get('value')
+        if (pattern.match(str(name)) and isinstance(value, (int, float))
+                and not isinstance(value, bool)):
+            found.append(str(name))
+    if found:
+        raise ValueError(
+            f'The {label} fit has visit-specific orbital timing parameters '
+            f'({", ".join(sorted(set(found)))}). Checkpoint products require '
+            'the orbit to be shared between visits.'
+        )
+
+
+def _checkpoint_reference_timing(
+    samples,
+    visit_samples,
+    epf_params,
+    ecf_config,
+    mjd_mids,
+    eclipse_epochs=None,
+    pid=0,
+):
+    """
+    Resolve each visit's eclipse epoch and the reference-eclipse timing.
+
+    The reference eclipse is the earliest observed one. Eclipse epochs are
+    inferred from the Stage-2 exposure midpoints and the shared-depth fit's
+    ephemeris (unless explicitly overridden), then counted relative to the
+    reference. Timing for both fits is evaluated at that same eclipse.
+
+    Parameters
+    ----------
+    samples : xarray.Dataset
+        Posterior samples from the shared-depth fit.
+    visit_samples : xarray.Dataset
+        Posterior samples from the fit with free (per-visit) depths.
+    epf_params, ecf_config : dict
+        Parsed Eureka parameter/control files used for fixed values and
+        ``compute_ltt``.
+    mjd_mids : array-like
+        Stage-2 exposure midpoints (MJD_TDB), one per visit.
+    eclipse_epochs : sequence or None, optional
+        Optional per-visit absolute epoch overrides (``None`` entries are
+        inferred). Epochs are counted from the ``t0`` ephemeris, as in
+        :func:`build_single_eclipse_products`.
+    pid : int, optional
+        Zero-based Eureka planet index.
+
+    Returns
+    -------
+    dict
+        ``eclipse_epoch`` (int array of orbits after the reference eclipse,
+        one per visit), ``period`` (float, days), and
+        ``shared_time``/``free_time`` (BJD_TDB sample arrays of the
+        reference eclipse in each fit).
+    """
+    compute_ltt = get_compute_ltt(ecf_config, default=True)
+    resolved = {}
+    for label, smp in (
+        ('shared-depth', samples),
+        ('free-depth', visit_samples),
+    ):
+        _reject_channel_specific_timing(smp, epf_params, pid, label)
+        n_samples = _infer_n_samples(smp)
+        per, _ = _resolve_visit_param(
+            smp, epf_params, 'per', 1, n_samples, channel=0, pid=pid,
+        )
+        t_epoch0 = _resolve_secondary_time_samples(
+            smp,
+            epf_params,
+            1,
+            n_samples,
+            channel=0,
+            eclipse_epoch=0,
+            compute_ltt=compute_ltt,
+            pid=pid,
+        )
+        resolved[label] = (per, t_epoch0)
+
+    per_shared, t_shared = resolved['shared-depth']
+    per_free, t_free = resolved['free-depth']
+    period = float(np.nanmedian(per_shared))
+    if not np.isclose(float(np.nanmedian(per_free)), period,
+                      rtol=1e-6, atol=0.0):
+        raise ValueError(
+            'The shared-depth and free-depth fits assume different orbital '
+            f'periods ({period} d vs {float(np.nanmedian(per_free))} d).'
+        )
+    # Peak-to-peak is exactly zero for a fixed period, unlike np.std, which
+    # can return ~1e-16 for long constant arrays through rounding.
+    if (np.nanmax(per_shared) > np.nanmin(per_shared)
+            or np.nanmax(per_free) > np.nanmin(per_free)):
+        warnings.warn(
+            'The orbital period was sampled rather than fixed; '
+            'orbitalPeriod reports its posterior median.',
+            stacklevel=2,
+        )
+
+    mjd_mids = np.asarray(mjd_mids, dtype=float)
+    t_ref_mjd = float(np.nanmedian(t_shared)) - timeOffset
+    inferred = np.rint((mjd_mids - t_ref_mjd) / period).astype(int)
+    overrides = (
+        [None] * mjd_mids.size if eclipse_epochs is None
+        else list(eclipse_epochs)
+    )
+    epochs = np.array(
+        [inferred[i] if e is None else int(e)
+         for i, e in enumerate(overrides)],
+        dtype=int,
+    )
+    if np.unique(epochs).size != epochs.size:
+        raise ValueError(
+            'Two or more visits map to the same eclipse epoch '
+            f'({epochs.tolist()}); check the visits and orbital period.'
+        )
+    inferred_only = np.array([e is None for e in overrides])
+    resid = np.abs(mjd_mids - (t_ref_mjd + epochs * period))
+    if np.any(resid[inferred_only] > 0.25 * period):
+        warnings.warn(
+            'At least one visit midpoint is more than a quarter orbit from '
+            'its predicted eclipse; check the orbital period and ephemeris.',
+            stacklevel=2,
+        )
+
+    reference = int(epochs.min())
+    return {
+        'eclipse_epoch': epochs - reference,
+        'period': period,
+        'shared_time': t_shared + reference * per_shared,
+        'free_time': t_free + reference * per_free,
+    }
+
+
+def _checkpoint_scalar_vars(shared_fp, timing):
+    """
+    Build the visit-independent checkpoint variables.
+
+    Parameters
+    ----------
+    shared_fp : array-like
+        Eclipse-depth samples (planet/star flux ratio) from the shared-depth
+        fit.
+    timing : dict
+        Output of :func:`_checkpoint_reference_timing`.
+
+    Returns
+    -------
+    dict of str to xarray.DataArray
+        0-d variables: ``sharedDepth*``, ``freeDepth_eclipseTime*``,
+        ``sharedDepth_eclipseTime*``, and ``orbitalPeriod``.
+    """
+    scalars = _scalar_stat_vars(
+        'sharedDepth',
+        np.asarray(shared_fp, dtype=float) * 1.0e6,
+        eclipseDepthDecimals,
+        eclipseDepth_units,
+    )
+    scalars['sharedDepth'].attrs['description'] = (
+        'Eclipse depth from the fit that shared one depth across all visits.'
+    )
+    for fit, samples in (('free', timing['free_time']),
+                         ('shared', timing['shared_time'])):
+        name = f'{fit}Depth_eclipseTime'
+        scalars.update(
+            _scalar_stat_vars(name, samples, eclipseTimeDecimals, time_units)
+        )
+        scalars[name].attrs['description'] = (
+            f'Predicted mid-eclipse time at the reference eclipse (the '
+            f'earliest observed one; eclipseEpoch = 0) from the {fit}-depth '
+            'fit.'
+        )
+    scalars['orbitalPeriod'] = xr.DataArray(
+        np.float64(timing['period']),
+        attrs={
+            'units': 'd',
+            'description': 'Orbital period assumed in the Stage-5 fits.',
+        },
+    )
+    return scalars
+
+
 def build_checkpoint_products(
     visits,
     stage5_samples,
@@ -3361,7 +3711,28 @@ def build_checkpoint_products(
     stage5_visit_samples,
 ):
     """
-    Build checkpoint products from shared- and visit-dependent-depth fits.
+    Build checkpoint products from shared- and free-depth Stage-5 fits.
+
+    The checkpoint catalog has one row per visit (integer ``visit``
+    coordinate) plus visit-independent scalar variables:
+
+    - ``freeDepth``, ``freeDepthError``, ``freeDepthUpperError``,
+      ``freeDepthLowerError`` (ppm, per visit): eclipse depths from the fit
+      in which each visit's depth was free.
+    - ``eclipseEpoch`` (integer, per visit): number of orbital periods
+      between the reference eclipse and that visit's eclipse. The reference
+      eclipse is the earliest observed one, so its value is 0.
+    - ``sharedDepth`` and its ``Error``/``UpperError``/``LowerError``
+      companions (ppm, scalar): eclipse depth from the fit that shared one
+      depth across all visits.
+    - ``freeDepth_eclipseTime`` and ``sharedDepth_eclipseTime`` (BJD_TDB,
+      scalar, each with ``Error``/``UpperError``/``LowerError``): predicted
+      mid-eclipse time at the reference eclipse from each fit.
+    - ``orbitalPeriod`` (units ``'d'``, scalar): the orbital period assumed
+      in the fits.
+
+    Per-visit absolute flux and observation metadata are unchanged. In the
+    FITS ``MEASUREMENTS`` table, the scalars are repeated on every row.
 
     Parameters
     ----------
@@ -3369,16 +3740,20 @@ def build_checkpoint_products(
         Per-eclipse inputs. Each dictionary must contain ``visit``,
         ``stage2_fits``, ``stage3_specdata``, ``stage4_lcdata``,
         ``stage4cal``, and ``SRC_DOI``/``src_doi``. Optional keys are
-        ``channel`` and ``eclipse_epoch``.
+        ``channel`` and ``eclipse_epoch`` (an absolute epoch override,
+        counted from the ``t0`` ephemeris).
     stage5_samples : str
-        Shared-depth Stage-5 posterior samples file. Supplies the joint
-        depth, all eclipse times, and all light-curve models and figures.
+        Shared-depth Stage-5 posterior samples file. Supplies ``sharedDepth``,
+        the epoch inference, and (with ``stage5_fit``) all light-curve
+        models and figures.
     stage5_visit_samples : str or xarray.Dataset
         Required posterior samples from a second simultaneous fit with
-        visit-dependent depths and shared orbital parameters. Used only
-        for numbered catalog rows' depths, with exact planet/channel keys
-        required (no fallback to shared depths or EPF values). No second
-        fit table, EPF, or ECF is needed.
+        visit-dependent depths and orbital parameters shared between visits.
+        Supplies ``freeDepth*`` and ``freeDepth_eclipseTime*``. Each visit's
+        exact planet/channel depth key is required (no fallback to the shared
+        depth or EPF values), and timing parameters must not be
+        channel-specific. No second fit table, EPF, or ECF is needed;
+        ``stage5_epf`` and ``stage5_ecf`` are used for both fits.
     stage5_fit : str
         Shared Stage-5 fit table containing all eclipses.
     stage5_epf, stage5_ecf : str or None
@@ -3408,30 +3783,32 @@ def build_checkpoint_products(
     Returns
     -------
     outputs : dict
-        Paths and in-memory datasets for the generated products. Catalog
-        visit labels are strings with ``joint`` last. The joint row stores
-        only depth statistics and shared context, not a fictional eclipse
-        time, stellar flux, or observation provenance. Light curves retain
-        integer visit indices and contain real observations only.
+        Paths and in-memory datasets for the generated products.
+        ``catalog_dataset`` includes the scalar variables, whereas the
+        per-visit ``catalog_datasets`` do not.
     """
     Path(out_dir).mkdir(parents=True, exist_ok=True)
 
     samples = _load_samples_dataset(stage5_samples)
     visit_samples = _load_samples_dataset(stage5_visit_samples)
-    joint_fp = _checkpoint_depth_samples(samples, pid=pid)
+    shared_fp = _checkpoint_depth_samples(samples, pid=pid)
     epf_params = parse_epf(stage5_epf)
     ecf_config = parse_ecf(stage5_ecf)
+    compute_ltt = get_compute_ltt(ecf_config, default=True)
 
     cat_datasets = []
     lc_datasets = []
     fit_channels = []
+    epoch_overrides = []
 
     for info in visits:
         visit = int(_visit_value(info, 'visit'))
-        if visit < 1 or any(
-            int(ds['visit'].values.item()) == visit for ds in cat_datasets
-        ):
-            raise ValueError('Checkpoint visits must be unique positive integers.')
+        if visit < 1 or visit in {
+            int(ds['visit'].values.item()) for ds in cat_datasets
+        }:
+            raise ValueError(
+                'Checkpoint visits must be unique positive integers.'
+            )
         stage2_fits = _visit_value(info, 'stage2_fits')
         stage3_specdata = _visit_value(info, 'stage3_specdata')
         stage4_lcdata = _visit_value(info, 'stage4_lcdata')
@@ -3456,27 +3833,30 @@ def build_checkpoint_products(
             required=False,
         )
 
-        fp = _checkpoint_depth_samples(
+        free_fp = _checkpoint_depth_samples(
             visit_samples, channel=_visit_channel(visit, channel), pid=pid
         )
-        cat_ds = _catalog_from_shared_fit(
+        cat_ds = _set_catalog_depth(
+            xr.Dataset(coords={'visit': [visit]}), free_fp, name='freeDepth'
+        )
+        cat_ds['freeDepth'].attrs['description'] = (
+            'Eclipse depth from the fit in which each visit had its own '
+            'depth.'
+        )
+        cat_ds = _add_visit_metadata(
+            cat_ds,
             stage2_fits,
             stage3_specdata,
             stage4cal,
-            samples,
-            epf_params,
-            ecf_config,
             visit,
             STAR,
             PLANET,
             src_doi,
             HLSPVER,
-            channel=channel,
-            eclipse_epoch=eclipse_epoch,
-            pid=pid,
+            ltt_corr=compute_ltt,
         )
-        cat_ds = _set_catalog_depth(cat_ds, fp)
-        cat_datasets.append(cat_ds.assign_coords(visit=[str(visit)]))
+        cat_datasets.append(cat_ds)
+        epoch_overrides.append(eclipse_epoch)
 
         lc_ds = build_lightcurve_dataset(
             stage2_fits,
@@ -3499,12 +3879,29 @@ def build_checkpoint_products(
 
     if not cat_datasets:
         raise ValueError('No visits provided for checkpoint products.')
-    cat_datasets.append(_joint_catalog_row(cat_datasets[0], joint_fp))
+
+    timing = _checkpoint_reference_timing(
+        samples,
+        visit_samples,
+        epf_params,
+        ecf_config,
+        [ds['MJD_MID'].item() for ds in cat_datasets],
+        eclipse_epochs=epoch_overrides,
+        pid=pid,
+    )
+    for ds, epoch in zip(cat_datasets, timing['eclipse_epoch']):
+        ds['eclipseEpoch'] = _da1(int(epoch), ds['visit'].item())
+        ds['eclipseEpoch'].attrs['description'] = (
+            'Orbital periods between the reference eclipse (the earliest '
+            'observed one) and this visit.'
+        )
+
     cat_combined, cat_h5 = save_multi_eclipse_hdf5(
         cat_datasets,
         checkpoint,
         out_dir=out_dir,
         hlspver=HLSPVER,
+        scalars=_checkpoint_scalar_vars(shared_fp, timing),
     )
     cat_fits = hdf5_checkpoint_to_fits(cat_h5) if make_fits else None
 
@@ -3523,7 +3920,7 @@ def build_checkpoint_products(
             stage5_samples,
             stage5_epf=stage5_epf,
             stage5_ecf=stage5_ecf,
-            date_obs=cat_combined['date_obs'].isel(visit=slice(0, -1)).values
+            date_obs=cat_combined['date_obs'].values
             if 'date_obs' in cat_combined else None,
             checkpoint=checkpoint,
             planet=PLANET,
