@@ -4,7 +4,8 @@ Build Rocky Worlds DDT eclipse catalog and light-curve products.
 
 This module creates single-eclipse and checkpoint HLSP products from Eureka
 outputs, including HDF5/netCDF catalog products, FITS catalog summaries, and
-grouped light-curve products with one native time axis per visit.
+grouped light-curve products with one native time axis per visit, plus
+checkpoint HLSP preview images.
 """
 
 from pathlib import Path
@@ -3733,6 +3734,8 @@ def build_checkpoint_products(
 
     Per-visit absolute flux and observation metadata are unchanged. In the
     FITS ``MEASUREMENTS`` table, the scalars are repeated on every row.
+    A single-panel, eclipse-centered HLSP preview PNG is always written,
+    showing eclipse-only cleaned flux, binned data, and the shared-fit model.
 
     Parameters
     ----------
@@ -3785,7 +3788,9 @@ def build_checkpoint_products(
     outputs : dict
         Paths and in-memory datasets for the generated products.
         ``catalog_dataset`` includes the scalar variables, whereas the
-        per-visit ``catalog_datasets`` do not.
+        per-visit ``catalog_datasets`` do not. ``preview_png`` is the path
+        to the HLSP ``*_preview.png`` image, independent of
+        ``make_checkpoint_plots``.
     """
     Path(out_dir).mkdir(parents=True, exist_ok=True)
 
@@ -3913,6 +3918,8 @@ def build_checkpoint_products(
         hlspver=HLSPVER,
         filtername=str(cat_combined['filter'].values[0]),
     )
+    preview_png = f'{lc_h5.removesuffix("_lc.h5")}_preview.png'
+    _make_checkpoint_preview(lc_datasets, timing, preview_png)
     checkpoint_figures = None
     if make_checkpoint_plots:
         checkpoint_figures = make_checkpoint_figures(
@@ -3939,6 +3946,7 @@ def build_checkpoint_products(
         'lightcurve_datasets': lc_tree,
         'lightcurve_visit_datasets': lc_datasets,
         'lightcurve_h5': lc_h5,
+        'preview_png': preview_png,
         'checkpoint_figures': checkpoint_figures,
     }
 
@@ -4890,6 +4898,60 @@ def _checkpoint_plot_rc():
         'ytick.minor.size': ticklen / 2,
         'figure.constrained_layout.use': True,
     }
+
+
+def _make_checkpoint_preview(lc_datasets, timing, out_path):
+    """Save an eclipse-centered HLSP preview from the delivered light curves."""
+    import matplotlib.pyplot as plt
+
+    period = float(timing['period'])
+    tmid = float(np.nanmedian(timing['shared_time']))
+    hours, flux, errors, models = [], [], [], []
+    for ds in lc_datasets:
+        model = ds['eclipseModel'].values.ravel()
+        clean = (
+            ds['cleanedFlux'] - ds['astroModel'] + ds['eclipseModel']
+        ).values.ravel()
+        hours.append(((ds.time.values - tmid + period / 2) % period
+                      - period / 2) * 24.0)
+        flux.append((clean - 1.0) * 1.0e6)
+        errors.append(ds['rawFluxErr'].values.ravel() * 1.0e6)
+        models.append((model - 1.0) * 1.0e6)
+
+    hours, flux, errors, models = (
+        np.concatenate(values) for values in (hours, flux, errors, models)
+    )
+    good = (
+        np.isfinite(hours) & np.isfinite(flux) & np.isfinite(errors)
+        & (errors > 0.0) & np.isfinite(models)
+    )
+    order = np.flatnonzero(good)
+    order = order[np.argsort(hours[order])]
+    if order.size == 0:
+        raise ValueError('No valid light-curve points for checkpoint preview.')
+    hours, flux, errors, models = (
+        values[order] for values in (hours, flux, errors, models)
+    )
+    hb, fb, _, eb, _ = _phase_bins_by_histogram(
+        hours, flux, flux - models, errors,
+    )
+
+    with plt.rc_context(_checkpoint_plot_rc()):
+        fig, ax = plt.subplots(figsize=(12, 4.8))
+        try:
+            ax.plot(hours, flux, '.', color='grey', alpha=0.1,
+                    markersize=3)
+            ax.errorbar(hb, fb, yerr=eb, fmt='.', color='k',
+                        label='Binned data', zorder=3)
+            ax.plot(hours, models, color='red', label='Eclipse model',
+                    zorder=4)
+            ax.set_ylim(*_padded_ylim([fb - eb, fb + eb, models]))
+            ax.set_xlabel('Time since mid-eclipse (hours)')
+            ax.set_ylabel('Planetary flux (ppm)')
+            ax.legend(loc='lower left')
+            fig.savefig(out_path, dpi=300, bbox_inches='tight')
+        finally:
+            plt.close(fig)
 
 
 def make_checkpoint_phase_folded_figure(
